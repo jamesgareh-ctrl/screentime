@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Family Screen Time Tracker</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Inter', -apple-system, system-ui, sans-serif; background: #0f172a; }
+  input, select, button { font-family: inherit; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getFirestore, doc, onSnapshot, setDoc }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import React, { useState, useEffect } from "https://esm.sh/react@18.3.1";
+import { createRoot } from "https://esm.sh/react-dom@18.3.1/client";
+
+// ============================================================
+//  1. FIREBASE CONFIG — paste your values here (setup guide, Step 3)
+// ============================================================
+const firebaseConfig = {
+  apiKey: "AIzaSyC_FBqejJsNNKejIm-PUGe8VSgcus6svno",
+  authDomain: "family-screentime-8e753.firebaseapp.com",
+  projectId: "family-screentime-8e753",
+  storageBucket: "family-screentime-8e753.firebasestorage.app",
+  messagingSenderId: "1094429883356",
+  appId: "1:1094429883356:web:20dbef208dd1d3a711ad19"
+};
+
+// ============================================================
+//  2. FAMILY PIN — change to your own (setup guide, Step 4)
+// ============================================================
+const FAMILY_PIN = "1234";
+
+// ============================================================
+//  Settings — tweak if you like
+// ============================================================
+const WEEKLY_ALLOWANCE = 20;
+const FREE_MINUTES = 60;
+const SOFT_MAX_MINUTES = 180;
+const SLOT_MINUTES = 15;
+const SLOT_COST = 0.5;
+const DEFAULT_NAMES = ["Alex", "Jordan"];
+
+// ---- Firebase init ----
+const fbApp = initializeApp(firebaseConfig);
+const db = getFirestore(fbApp);
+const DOC = doc(db, "trackers", "family");
+
+// ---- helpers ----
+const getWeekKey = () => {
+  const now = new Date();
+  const start = new Date(now.getFullYear(), 0, 1);
+  const week = Math.ceil(((now - start) / 86400000 + start.getDay() + 1) / 7);
+  return now.getFullYear() + "-W" + week;
+};
+const getTodayKey = () => new Date().toISOString().split("T")[0];
+const getWeekDays = () => {
+  const now = new Date();
+  const day = now.getDay();
+  const mondayOffset = day === 0 ? -6 : 1 - day;
+  const monday = new Date(now);
+  monday.setDate(now.getDate() + mondayOffset);
+  const days = [];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(monday);
+    d.setDate(monday.getDate() + i);
+    days.push(d.toISOString().split("T")[0]);
+  }
+  return days;
+};
+const formatMoney = (v) => "£" + Math.abs(v).toFixed(2);
+const formatMins = (m) => {
+  const h = Math.floor(m / 60), mins = m % 60;
+  if (h === 0) return mins + "m";
+  if (mins === 0) return h + "h";
+  return h + "h " + mins + "m";
+};
+const costForMinutes = (mins) => {
+  const billable = Math.max(0, mins - FREE_MINUTES);
+  const slots = Math.ceil(billable / SLOT_MINUTES);
+  return { slots, cost: +(slots * SLOT_COST).toFixed(2) };
+};
+
+const blankChild = () => ({ totalSaved: 0, dailyUsage: {} });
+const blankData = () => ({
+  weekKey: getWeekKey(),
+  names: DEFAULT_NAMES,
+  children: [blankChild(), blankChild()],
+});
+
+// roll over to a new week, banking leftover balances into savings
+const rolloverIfNeeded = (data) => {
+  if (!data) return blankData();
+  if (data.weekKey === getWeekKey()) return data;
+  const children = (data.children || []).map((c) => {
+    const spent = Object.values(c.dailyUsage || {})
+      .reduce((s, mins) => s + costForMinutes(mins).cost, 0);
+    const leftover = Math.max(0, WEEKLY_ALLOWANCE - spent);
+    return { totalSaved: +((c.totalSaved || 0) + leftover).toFixed(2), dailyUsage: {} };
+  });
+  return { ...data, weekKey: getWeekKey(), children };
+};
+
+const e = React.createElement;
+
+function App() {
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [active, setActive] = useState(0);
+  const [editMode, setEditMode] = useState(false);
+  const [pinInput, setPinInput] = useState("");
+  const [pinError, setPinError] = useState(false);
+  const [editingName, setEditingName] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [entryDay, setEntryDay] = useState(getTodayKey());
+  const [entryHours, setEntryHours] = useState("");
+  const [entryMins, setEntryMins] = useState("");
+
+  // live subscription
+  useEffect(() => {
+    const unsub = onSnapshot(DOC, (snap) => {
+      let d = snap.exists() ? snap.data() : blankData();
+      const rolled = rolloverIfNeeded(d);
+      if (JSON.stringify(rolled) !== JSON.stringify(d)) {
+        setDoc(DOC, rolled).catch(() => {});
+        d = rolled;
+      }
+      setData(d);
+      setLoading(false);
+    }, (err) => {
+      console.error(err);
+      setLoading(false);
+    });
+    return () => unsub();
+  }, []);
+
+  const save = (newData) => {
+    setData(newData);
+    setDoc(DOC, newData).catch((err) => console.error("Save failed", err));
+  };
+
+  if (loading) {
+    return e("div", { style: S.loading }, "Loading…");
+  }
+  if (!data) {
+    return e("div", { style: S.loading }, "Could not connect. Check your Firebase config.");
+  }
+
+  const names = data.names || DEFAULT_NAMES;
+  const children = data.children || [blankChild(), blankChild()];
+  const child = children[active] || blankChild();
+  const weekDays = getWeekDays();
+  const today = getTodayKey();
+
+  const weekSpent = +Object.values(child.dailyUsage || {})
+    .reduce((s, mins) => s + costForMinutes(mins).cost, 0).toFixed(2);
+  const balance = +(WEEKLY_ALLOWANCE - weekSpent).toFixed(2);
+  const balancePct = Math.max(0, Math.min((balance / WEEKLY_ALLOWANCE) * 100, 100));
+  const dayLabel = (k) => new Date(k).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
+
+  const updateChild = (updater) => {
+    const newChildren = children.map((c, i) => i === active ? updater(c) : c);
+    save({ ...data, children: newChildren });
+  };
+
+  const saveEntry = () => {
+    const mins = (parseInt(entryHours) || 0) * 60 + (parseInt(entryMins) || 0);
+    updateChild((c) => ({ ...c, dailyUsage: { ...(c.dailyUsage || {}), [entryDay]: mins } }));
+    setEntryHours(""); setEntryMins("");
+  };
+  const clearEntry = (k) => {
+    updateChild((c) => {
+      const u = { ...(c.dailyUsage || {}) };
+      delete u[k];
+      return { ...c, dailyUsage: u };
+    });
+  };
+  const resetWeek = () => {
+    updateChild((c) => ({ totalSaved: c.totalSaved || 0, dailyUsage: {} }));
+    setConfirmReset(false);
+  };
+  const saveName = (val) => {
+    const newNames = names.map((n, i) => i === active ? (val || DEFAULT_NAMES[i]) : n);
+    save({ ...data, names: newNames });
+    setEditingName(false);
+  };
+  const tryPin = () => {
+    if (pinInput === FAMILY_PIN) { setEditMode(true); setPinInput(""); setPinError(false); }
+    else { setPinError(true); }
+  };
+
+  // ---- render ----
+  return e("div", { style: S.page },
+    e("div", { style: S.header },
+      e("div", { style: S.headerSmall }, "Screen Time"),
+      e("div", { style: S.headerBig }, "Family Tracker")
+    ),
+
+    // tabs
+    e("div", { style: S.tabs },
+      names.map((name, i) =>
+        e("button", {
+          key: i,
+          onClick: () => { setActive(i); setConfirmReset(false); },
+          style: {
+            ...S.tab,
+            border: active === i ? "1.5px solid #6366f1" : "1.5px solid rgba(255,255,255,0.08)",
+            background: active === i ? "rgba(99,102,241,0.15)" : "rgba(255,255,255,0.03)",
+            color: active === i ? "#a5b4fc" : "#64748b",
+            fontWeight: active === i ? 700 : 400,
+          }
+        }, name)
+      )
+    ),
+
+    e("div", { style: { padding: "0 16px" } },
+
+      // edit-mode toggle / pin
+      e("div", { style: { textAlign: "center", marginTop: 12 } },
+        editMode
+          ? e("div", null,
+              editingName
+                ? e("input", {
+                    autoFocus: true, defaultValue: names[active],
+                    onKeyDown: (ev) => ev.key === "Enter" && saveName(ev.target.value),
+                    onBlur: (ev) => saveName(ev.target.value),
+                    style: S.nameInput
+                  })
+                : e("button", { onClick: () => setEditingName(true), style: S.linkBtn }, "✏️ Rename " + names[active]),
+              e("span", { style: { color: "#334155", margin: "0 8px" } }, "·"),
+              e("button", { onClick: () => setEditMode(false), style: S.linkBtn }, "🔓 Editing — tap to lock")
+            )
+          : e("div", { style: { display: "flex", gap: 8, justifyContent: "center", alignItems: "center" } },
+              e("input", {
+                type: "password", inputMode: "numeric", placeholder: "PIN to edit",
+                value: pinInput,
+                onChange: (ev) => { setPinInput(ev.target.value); setPinError(false); },
+                onKeyDown: (ev) => ev.key === "Enter" && tryPin(),
+                style: { ...S.pinInput, border: pinError ? "1px solid #f87171" : "1px solid rgba(255,255,255,0.1)" }
+              }),
+              e("button", { onClick: tryPin, style: S.pinBtn }, "Unlock")
+            )
+      ),
+
+      // balance card
+      e("div", { style: S.card },
+        e("div", { style: S.label }, "This Week's Money"),
+        e("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "flex-end", marginBottom: 16 } },
+          e("div", null,
+            e("div", { style: { fontSize: 44, fontWeight: 800, color: balance > 0 ? "#34d399" : "#f87171", lineHeight: 1 } },
+              (balance < 0 ? "-" : "") + formatMoney(balance)),
+            e("div", { style: { fontSize: 12, color: "#475569", marginTop: 4 } }, "remaining of " + formatMoney(WEEKLY_ALLOWANCE))
+          ),
+          e("div", { style: { textAlign: "right" } },
+            e("div", { style: { fontSize: 22, fontWeight: 700, color: "#f472b6" } }, formatMoney(weekSpent)),
+            e("div", { style: { fontSize: 12, color: "#475569", marginTop: 4 } }, "spent on screens")
+          )
+        ),
+        e("div", { style: S.barTrack },
+          e("div", { style: { ...S.barFill, width: balancePct + "%", background: "linear-gradient(90deg,#10b981,#34d399)" } })
+        ),
+        e("div", { style: S.savedRow },
+          e("span", { style: { fontSize: 13, color: "#94a3b8" } }, "Total saved (all time)"),
+          e("span", { style: { fontSize: 18, fontWeight: 700, color: "#34d399" } },
+            formatMoney(+((child.totalSaved || 0) + Math.max(0, balance)).toFixed(2)))
+        )
+      ),
+
+      // entry card — only in edit mode
+      editMode && e("div", { style: { ...S.card, background: "rgba(99,102,241,0.06)", border: "1px solid rgba(99,102,241,0.2)" } },
+        e("div", { style: S.label }, "Enter Actual Screen Time"),
+        e("div", { style: { fontSize: 13, color: "#94a3b8", marginBottom: 14 } },
+          "Pick a day and enter " + names[active] + "'s total from the phone's Screen Time. First hour each day is free; beyond that it's 50p per 15 minutes."),
+        e("select", {
+          value: entryDay, onChange: (ev) => setEntryDay(ev.target.value), style: S.select
+        },
+          weekDays.filter((d) => d <= today).map((d) =>
+            e("option", { key: d, value: d, style: { background: "#1e293b" } },
+              dayLabel(d) + (d === today ? " (today)" : "") +
+              (child.dailyUsage && child.dailyUsage[d] !== undefined ? " — " + formatMins(child.dailyUsage[d]) + " logged" : "")
+            )
+          )
+        ),
+        e("div", { style: { display: "flex", gap: 10, marginBottom: 14 } },
+          e("div", { style: { flex: 1 } },
+            e("input", { type: "number", min: "0", placeholder: "0", value: entryHours,
+              onChange: (ev) => setEntryHours(ev.target.value), style: S.numInput }),
+            e("div", { style: S.numLabel }, "hours")
+          ),
+          e("div", { style: { flex: 1 } },
+            e("input", { type: "number", min: "0", max: "59", placeholder: "0", value: entryMins,
+              onChange: (ev) => setEntryMins(ev.target.value), style: S.numInput }),
+            e("div", { style: S.numLabel }, "minutes")
+          )
+        ),
+        (entryHours !== "" || entryMins !== "") && (() => {
+          const mins = (parseInt(entryHours) || 0) * 60 + (parseInt(entryMins) || 0);
+          const { cost } = costForMinutes(mins);
+          return e("div", { style: { fontSize: 13, color: "#a5b4fc", textAlign: "center", marginBottom: 14 } },
+            formatMins(mins) + " → " + (cost > 0 ? formatMoney(cost) + " charge" : "free (within the hour)") +
+            (mins > SOFT_MAX_MINUTES ? "  · over 3h" : ""));
+        })(),
+        e("button", {
+          onClick: saveEntry,
+          disabled: entryHours === "" && entryMins === "",
+          style: {
+            ...S.primaryBtn,
+            background: (entryHours === "" && entryMins === "") ? "rgba(255,255,255,0.05)" : "linear-gradient(135deg,#6366f1,#8b5cf6)",
+            color: (entryHours === "" && entryMins === "") ? "#334155" : "#fff",
+            cursor: (entryHours === "" && entryMins === "") ? "not-allowed" : "pointer",
+          }
+        }, child.dailyUsage && child.dailyUsage[entryDay] !== undefined ? "Update this day" : "Save")
+      ),
+
+      // week breakdown
+      e("div", { style: S.card },
+        e("div", { style: S.label }, "This Week"),
+        weekDays.map((d) => {
+          const logged = child.dailyUsage && child.dailyUsage[d] !== undefined;
+          const mins = logged ? child.dailyUsage[d] : 0;
+          const cost = logged ? costForMinutes(mins).cost : 0;
+          const isFuture = d > today;
+          return e("div", { key: d, style: {
+            ...S.dayRow,
+            background: d === today ? "rgba(99,102,241,0.08)" : "rgba(255,255,255,0.03)",
+            border: d === today ? "1px solid rgba(99,102,241,0.2)" : "1px solid transparent",
+            opacity: isFuture ? 0.4 : 1,
+          } },
+            e("div", null,
+              e("div", { style: { fontSize: 14, color: "#e2e8f0" } }, dayLabel(d) + (d === today ? " · today" : "")),
+              e("div", { style: { fontSize: 12, color: "#64748b", marginTop: 2 } },
+                (isFuture ? "—" : logged ? formatMins(mins) : "not logged") +
+                (logged && mins > SOFT_MAX_MINUTES ? "  · over 3h" : ""))
+            ),
+            e("div", { style: { display: "flex", alignItems: "center", gap: 10 } },
+              logged
+                ? [
+                    e("span", { key: "c", style: { fontSize: 15, fontWeight: 700, color: cost > 0 ? "#f472b6" : "#34d399" } },
+                      cost > 0 ? "-" + formatMoney(cost) : "free"),
+                    editMode && e("button", { key: "x", onClick: () => clearEntry(d), style: S.clearBtn, title: "Clear" }, "×")
+                  ]
+                : e("span", { style: { fontSize: 13, color: "#334155" } }, isFuture ? "" : "—")
+            )
+          );
+        })
+      ),
+
+      // reset (edit mode only)
+      editMode && e("div", { style: { marginTop: 20, textAlign: "center" } },
+        !confirmReset
+          ? e("button", { onClick: () => setConfirmReset(true), style: S.resetLink }, "Reset week for " + names[active])
+          : e("div", { style: S.resetBox },
+              e("div", { style: { fontSize: 13, color: "#fca5a5", marginBottom: 12 } },
+                "Reset " + names[active] + "'s week? Fresh " + formatMoney(WEEKLY_ALLOWANCE) + " and this week's logged days cleared."),
+              e("div", { style: { display: "flex", gap: 8 } },
+                e("button", { onClick: () => setConfirmReset(false), style: S.cancelBtn }, "Cancel"),
+                e("button", { onClick: resetWeek, style: S.confirmBtn }, "Yes, reset")
+              )
+            )
+      ),
+
+      e("div", { style: { height: 40 } })
+    )
+  );
+}
+
+const S = {
+  loading: { minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", color: "#64748b", background: "#0f172a", fontSize: 15 },
+  page: { minHeight: "100vh", background: "linear-gradient(135deg,#0f172a,#1e293b 50%,#0f172a)", color: "#f1f5f9", paddingBottom: 40 },
+  header: { background: "rgba(255,255,255,0.04)", borderBottom: "1px solid rgba(255,255,255,0.08)", padding: "16px 20px", textAlign: "center" },
+  headerSmall: { fontSize: 11, letterSpacing: 3, color: "#64748b", textTransform: "uppercase", marginBottom: 4 },
+  headerBig: { fontSize: 22, fontWeight: 700, color: "#f8fafc" },
+  tabs: { display: "flex", margin: "20px 16px 0", gap: 8 },
+  tab: { flex: 1, padding: "12px 8px", borderRadius: 12, fontSize: 15, cursor: "pointer" },
+  card: { background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 20, padding: "22px 20px", marginTop: 12 },
+  label: { fontSize: 11, color: "#64748b", letterSpacing: 2, textTransform: "uppercase", marginBottom: 16 },
+  barTrack: { background: "rgba(255,255,255,0.08)", borderRadius: 99, height: 8 },
+  barFill: { height: "100%", borderRadius: 99, transition: "width 0.4s ease" },
+  savedRow: { marginTop: 16, padding: "12px 16px", background: "rgba(52,211,153,0.08)", borderRadius: 10, border: "1px solid rgba(52,211,153,0.15)", display: "flex", justifyContent: "space-between", alignItems: "center" },
+  select: { width: "100%", boxSizing: "border-box", padding: "12px", borderRadius: 10, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(99,102,241,0.3)", color: "#f1f5f9", fontSize: 14, marginBottom: 12, outline: "none" },
+  numInput: { width: "100%", boxSizing: "border-box", padding: "14px", borderRadius: 10, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(99,102,241,0.3)", color: "#f1f5f9", fontSize: 18, textAlign: "center", outline: "none" },
+  numLabel: { textAlign: "center", fontSize: 11, color: "#64748b", marginTop: 4 },
+  primaryBtn: { width: "100%", padding: "15px", borderRadius: 12, border: "none", fontSize: 16, fontWeight: 700 },
+  dayRow: { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 14px", marginBottom: 6, borderRadius: 10 },
+  clearBtn: { background: "none", border: "none", color: "#475569", fontSize: 16, cursor: "pointer", padding: 0 },
+  linkBtn: { background: "none", border: "none", color: "#22d3ee", fontSize: 12, cursor: "pointer" },
+  nameInput: { background: "rgba(255,255,255,0.08)", border: "1px solid #6366f1", borderRadius: 8, padding: "6px 12px", color: "#f1f5f9", fontSize: 14, outline: "none", width: 160, textAlign: "center" },
+  pinInput: { background: "rgba(255,255,255,0.06)", borderRadius: 8, padding: "8px 12px", color: "#f1f5f9", fontSize: 14, outline: "none", width: 110, textAlign: "center" },
+  pinBtn: { background: "rgba(99,102,241,0.2)", border: "1px solid rgba(99,102,241,0.4)", borderRadius: 8, padding: "8px 14px", color: "#a5b4fc", fontSize: 13, fontWeight: 700, cursor: "pointer" },
+  resetLink: { background: "none", border: "none", color: "#334155", fontSize: 12, cursor: "pointer", textDecoration: "underline" },
+  resetBox: { background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.2)", borderRadius: 12, padding: 16 },
+  cancelBtn: { flex: 1, padding: 10, borderRadius: 8, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.1)", color: "#94a3b8", fontSize: 13, cursor: "pointer" },
+  confirmBtn: { flex: 1, padding: 10, borderRadius: 8, background: "rgba(239,68,68,0.2)", border: "1px solid rgba(239,68,68,0.3)", color: "#fca5a5", fontSize: 13, cursor: "pointer", fontWeight: 700 },
+};
+
+createRoot(document.getElementById("root")).render(e(App));
+</script>
+</body>
+</html>
